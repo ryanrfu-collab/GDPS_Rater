@@ -8,9 +8,9 @@
 	},
 	"id": "gdps.mod-rater",
 	"name": "GDPS Mod Rater",
-	"version": "v1.1.0",
+	"version": "v2.1.0",
 	"developer": "GDPS Staff",
-	"description": "Private in-game difficulty calculator (12 safe-frame buckets) and mod-log generator for GDPS moderators.",
+	"description": "All-in-one private in-game difficulty calculator, level analyzer, and #mod-logs exporter for GDPS moderators.",
 	"dependencies": {
 		"geode.node-ids": ">=1.22.0"
 	}
