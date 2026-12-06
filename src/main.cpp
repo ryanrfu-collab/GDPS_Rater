@@ -1,10 +1,12 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/PauseLayer.hpp>
+#include <Geode/modify/EndLevelLayer.hpp>
 #include <Geode/ui/Popup.hpp>
 #include <Geode/ui/TextInput.hpp>
 #include <Geode/utils/general.hpp>
 #include <cmath>
 #include <algorithm>
+#include <vector>
 
 using namespace geode::prelude;
 
@@ -26,17 +28,28 @@ protected:
     TextInput* m_f31_40 = nullptr;
     TextInput* m_f41_60 = nullptr;
 
-    // CPS Inputs
-    TextInput* m_avgCps  = nullptr;
-    TextInput* m_peakCps = nullptr;
+    // CPS, Time Override & Notes Inputs
+    TextInput* m_avgCps     = nullptr;
+    TextInput* m_peakCps    = nullptr;
+    TextInput* m_timeSecIn  = nullptr;
+    TextInput* m_notesInput = nullptr;
 
     // Gameplay Modifiers
     bool m_chokepoint = false;
     bool m_memory     = false;
     bool m_waveShip   = false;
+    bool m_twoPlayer  = false;
 
-    CCLabelBMFont* m_resultLabel = nullptr;
-    std::string m_lastRatingStr  = "Auto 1* / Easy 2*";
+    // Feature Tier & +/-1 Star Override State
+    int m_featureIdx   = 0; // 0=Rate, 1=Featured, 2=Epic, 3=Legendary, 4=Mythic
+    int m_starOverride = 0; // -1, 0, or +1
+
+    CCLabelBMFont* m_resultLabel   = nullptr;
+    CCLabelBMFont* m_statsLabel    = nullptr;
+    CCLabelBMFont* m_featureLabel  = nullptr;
+    CCLabelBMFont* m_overrideLabel = nullptr;
+
+    std::string m_lastRatingStr = "Auto 1* / Easy 2*";
 
     int parseInt(TextInput* input) {
         if (!input) return 0;
@@ -63,15 +76,81 @@ protected:
         }
     }
 
+    std::string formatTimeMMSS(int totalSeconds) {
+        if (totalSeconds <= 0) return "0:00";
+        int mins = totalSeconds / 60;
+        int secs = totalSeconds % 60;
+        return fmt::format("{}:{:02d}", mins, secs);
+    }
+
+    int detectLevelSeconds(GJGameLevel* level) {
+        if (!level) return 60;
+        if (auto playLayer = PlayLayer::get()) {
+            if (playLayer->m_levelLength > 0.0f) {
+                return std::max(1, static_cast<int>(std::round(playLayer->m_levelLength)));
+            }
+        }
+        if (level->m_timestamp > 0) {
+            return std::max(1, static_cast<int>(std::round(level->m_timestamp / 240.0f)));
+        }
+        switch (level->m_levelLength) {
+            case 0: return 8;
+            case 1: return 20;
+            case 2: return 45;
+            case 3: return 80;
+            case 4: return 140;
+            default: return 45;
+        }
+    }
+
+    const char* getFeatureName() {
+        switch (m_featureIdx) {
+            case 1: return "Featured";
+            case 2: return "Epic";
+            case 3: return "Legendary";
+            case 4: return "Mythic";
+            default: return "Star Rate Only";
+        }
+    }
+
+    std::string getOverrideStr() {
+        if (m_starOverride > 0) return "+1*";
+        if (m_starOverride < 0) return "-1*";
+        return "0*";
+    }
+
+    std::string applyStarOverride(const std::string& baseRating, int delta) {
+        if (delta == 0) return baseRating;
+        static const std::vector<std::string> tiers = {
+            "Auto 1* / Easy 2*",
+            "Normal 3*",
+            "Hard 4* - 5*",
+            "Harder 6* - 7*",
+            "Insane 8* - 9*",
+            "Easy Demon 10*",
+            "Medium Demon 10*",
+            "Hard Demon 10*",
+            "Insane Demon 10*",
+            "Extreme Demon 10*"
+        };
+        for (int i = 0; i < static_cast<int>(tiers.size()); ++i) {
+            if (tiers[i] == baseRating) {
+                int nextIdx = std::clamp(i + delta, 0, static_cast<int>(tiers.size()) - 1);
+                return fmt::format("{} (Adjusted {})", tiers[nextIdx], delta > 0 ? "+1" : "-1");
+            }
+        }
+        return baseRating;
+    }
+
     void recalculate() {
         int b0_1   = parseInt(m_f0_1);
         int b2     = parseInt(m_f2);
         int b3     = parseInt(m_f3);
-        int b4     = parseInt(m_f4);
-        int b5_6   = parseInt(m_f5_6);
-        int b7_8   = parseInt(m_f7_8);
-        int b9_12  = parseInt(m_f9_12);
-        int b13_16 = parseInt(m_f13_16);
+        int b4     = parseInt(m_f4);     // 60fps frame perfects (4/240)
+        int b5_6   = parseInt(m_f5_6);   // 40-48fps frame perfects
+        int b7_8   = parseInt(m_f7_8);   // 30fps frame perfects (8/240)
+        int b9_12  = parseInt(m_f9_12);  // 20-26fps timings
+        int b13_16 = parseInt(m_f13_16); // 15-18fps timings
         int b17_24 = parseInt(m_f17_24);
         int b25_30 = parseInt(m_f25_30);
         int b31_40 = parseInt(m_f31_40);
@@ -79,77 +158,94 @@ protected:
 
         float avgCps  = parseFloat(m_avgCps);
         float peakCps = parseFloat(m_peakCps);
+        int levelSecs = parseInt(m_timeSecIn);
 
-        // Calibrated 240Hz Safe-Frame Scoring:
-        // - 0-1 to 4/240 drive true Demon difficulty
-        // - 5-6 to 12/240 drive Harder 6* - Insane 9* & entry Demons
-        // - 13-60/240 add light endurance/consistency weight without overrating old 1.0 levels
+        int ultraTightClicks = b0_1 + b2 + b3 + b4;            // <= 60fps FPs
+        int demonClicks      = ultraTightClicks + b5_6 + b7_8; // <= 30fps FPs
+        int totalClicks      = demonClicks + b9_12 + b13_16 + b17_24 + b25_30 + b31_40 + b41_60;
+
+        // Strong Calibrated 240Hz Safe-Frame Scoring:
+        // - 0-1 to 4/240 (240fps - 60fps FPs): Hard / Insane / Extreme Demon drivers
+        // - 5-6 & 7-8/240 (48fps - 30fps FPs): Insane 8*-9* -> Easy/Medium Demon drivers
+        // - 9-16/240: Harder 6*-7* -> Insane 8* drivers
         float frameScore =
-              (b0_1   * 4.50f)
-            + (b2     * 3.10f)
-            + (b3     * 2.20f)
-            + (b4     * 1.60f)
-            + (b5_6   * 1.05f)
-            + (b7_8   * 0.68f)
-            + (b9_12  * 0.40f)
-            + (b13_16 * 0.22f)
-            + (b17_24 * 0.11f)
-            + (b25_30 * 0.06f)
-            + (b31_40 * 0.03f)
-            + (b41_60 * 0.015f);
+              (b0_1   * 14.00f)
+            + (b2     * 10.50f)
+            + (b3     * 8.00f)
+            + (b4     * 6.00f)
+            + (b5_6   * 4.50f)
+            + (b7_8   * 3.40f)
+            + (b9_12  * 1.50f)
+            + (b13_16 * 0.65f)
+            + (b17_24 * 0.25f)
+            + (b25_30 * 0.10f)
+            + (b31_40 * 0.05f)
+            + (b41_60 * 0.02f);
 
-        // CPS contribution (handles spam/speed sections cleanly)
-        float cpsScore = (avgCps * 1.35f) + (std::max(0.0f, peakCps - 5.0f) * 0.55f);
-
+        // CPS contribution
+        float cpsScore = (avgCps * 2.10f) + (std::max(0.0f, peakCps - 4.0f) * 0.90f);
         float score = frameScore + cpsScore;
 
-        // Length multiplier (endurance factor)
-        int len = m_level ? m_level->m_levelLength : 2;
-        if (len == 0) score *= 0.85f;      // Tiny
-        else if (len == 1) score *= 0.93f; // Short
-        else if (len == 3) score *= 1.12f; // Long
-        else if (len == 4) score *= 1.24f; // XL
+        // Continuous Level Time Endurance Multiplier (60s = 1.00x baseline)
+        float timeMult = 1.0f;
+        if (levelSecs > 0) {
+            timeMult = std::clamp(0.84f + (levelSecs / 240.0f), 0.84f, 1.42f);
+        }
+        score *= timeMult;
 
         // Gameplay Modifiers
-        if (m_chokepoint) score += 4.5f;
-        if (m_memory)     score += 5.0f;
-        if (m_waveShip)   score += 3.5f;
+        if (m_chokepoint) score += 7.5f;
+        if (m_memory)     score += 8.0f;
+        if (m_waveShip)   score += 6.0f;
+        if (m_twoPlayer)  score += 9.5f;
 
-        // Tight-timing Demon gate: prevents levels with zero 0-4/240 timings
-        // from accidentally crossing into Hard+ Demon purely from high object/click count
-        int tightClicks = b0_1 + b2 + b3 + b4;
-        if (tightClicks == 0 && score > 54.0f) {
-            score = 44.0f + (score - 44.0f) * 0.35f;
+        // Demon Gate: levels with ZERO <=30fps timings (0-8/240) cap around Insane 9*
+        if (demonClicks == 0 && score > 52.0f) {
+            score = 43.0f + (score - 43.0f) * 0.30f;
         }
 
-        // Map score to Star / Demon tier
-        if (score < 7.5f)        m_lastRatingStr = "Auto 1* / Easy 2*";
-        else if (score < 13.5f)  m_lastRatingStr = "Normal 3*";
-        else if (score < 21.0f)  m_lastRatingStr = "Hard 4* - 5*";
-        else if (score < 31.0f)  m_lastRatingStr = "Harder 6* - 7*";
-        else if (score < 45.0f)  m_lastRatingStr = "Insane 8* - 9*";
-        else if (score < 66.0f)  m_lastRatingStr = "Easy Demon 10*";
-        else if (score < 92.0f)  m_lastRatingStr = "Medium Demon 10*";
-        else if (score < 128.0f) m_lastRatingStr = "Hard Demon 10*";
-        else if (score < 175.0f) m_lastRatingStr = "Insane Demon 10*";
-        else                     m_lastRatingStr = "Extreme Demon 10*";
+        // Base Star / Demon Tier
+        std::string baseRating;
+        if (score < 9.0f)        baseRating = "Auto 1* / Easy 2*";
+        else if (score < 16.0f)  baseRating = "Normal 3*";
+        else if (score < 25.0f)  baseRating = "Hard 4* - 5*";
+        else if (score < 37.0f)  baseRating = "Harder 6* - 7*";
+        else if (score < 52.0f)  baseRating = "Insane 8* - 9*";
+        else if (score < 78.0f)  baseRating = "Easy Demon 10*";
+        else if (score < 112.0f) baseRating = "Medium Demon 10*";
+        else if (score < 155.0f) baseRating = "Hard Demon 10*";
+        else if (score < 210.0f) baseRating = "Insane Demon 10*";
+        else                     baseRating = "Extreme Demon 10*";
+
+        m_lastRatingStr = applyStarOverride(baseRating, m_starOverride);
 
         if (m_resultLabel) {
             m_resultLabel->setString(
                 fmt::format("Score: {:.1f}  |  {}", score, m_lastRatingStr).c_str()
             );
         }
+
+        if (m_statsLabel) {
+            int objs = m_level ? m_level->m_objectCount.value() : 0;
+            std::string ldmWarn = (objs >= 50000) ? " [High Obj - Check LDM]" : "";
+            m_statsLabel->setString(
+                fmt::format(
+                    "Time: {} ({}s, {:.2f}x)  |  <=30fps (0-8f): {}  |  Clicks: {}  |  Objs: {}{}",
+                    formatTimeMMSS(levelSecs), levelSecs, timeMult, demonClicks, totalClicks, objs, ldmWarn
+                ).c_str()
+            );
+        }
     }
 
     TextInput* addBucketInput(const char* label, CCPoint pos, float width = 50.f) {
         auto lbl = CCLabelBMFont::create(label, "goldFont.fnt");
-        lbl->setScale(0.35f);
-        lbl->setPosition({pos.x, pos.y + 17.f});
+        lbl->setScale(0.34f);
+        lbl->setPosition({pos.x, pos.y + 16.f});
         m_mainLayer->addChild(lbl);
 
         auto input = TextInput::create(width, "0");
         input->setCommonFilter(CommonFilter::Float);
-        input->setScale(0.88f);
+        input->setScale(0.85f);
         input->setPosition(pos);
         input->setCallback([this](const std::string&) {
             this->recalculate();
@@ -158,20 +254,22 @@ protected:
         return input;
     }
 
-    void addToggle(const char* text, CCPoint pos, bool* flag) {
+    void addToggle(const char* text, CCPoint pos, bool* flag, bool initialState = false) {
+        *flag = initialState;
         auto toggler = CCMenuItemToggler::createWithStandardSprites(
             this,
             menu_selector(RaterPopup::onToggleOption),
-            0.60f
+            0.56f
         );
+        toggler->toggle(initialState);
         toggler->setUserData(flag);
         toggler->setPosition(pos);
         m_buttonMenu->addChild(toggler);
 
         auto lbl = CCLabelBMFont::create(text, "bigFont.fnt");
-        lbl->setScale(0.33f);
+        lbl->setScale(0.31f);
         lbl->setAnchorPoint({0.f, 0.5f});
-        lbl->setPosition({pos.x + 15.f, pos.y});
+        lbl->setPosition({pos.x + 14.f, pos.y});
         m_mainLayer->addChild(lbl);
     }
 
@@ -184,24 +282,70 @@ protected:
         }
     }
 
+    void onCycleFeature(CCObject*) {
+        m_featureIdx = (m_featureIdx + 1) % 5;
+        if (m_featureLabel) {
+            m_featureLabel->setString(fmt::format("Tier: {}", getFeatureName()).c_str());
+        }
+    }
+
+    void onCycleOverride(CCObject*) {
+        if (m_starOverride == 0) m_starOverride = 1;
+        else if (m_starOverride == 1) m_starOverride = -1;
+        else m_starOverride = 0;
+
+        if (m_overrideLabel) {
+            m_overrideLabel->setString(fmt::format("Adj: {}", getOverrideStr()).c_str());
+        }
+        this->recalculate();
+    }
+
+    void onResetAll(CCObject*) {
+        TextInput* allInputs[] = {
+            m_f0_1, m_f2, m_f3, m_f4, m_f5_6, m_f7_8,
+            m_f9_12, m_f13_16, m_f17_24, m_f25_30, m_f31_40, m_f41_60,
+            m_avgCps, m_peakCps
+        };
+        for (auto* inp : allInputs) {
+            if (inp) inp->setString("");
+        }
+        if (m_notesInput) m_notesInput->setString("");
+        if (m_timeSecIn) {
+            m_timeSecIn->setString(fmt::format("{}", detectLevelSeconds(m_level)));
+        }
+        m_featureIdx = 0;
+        m_starOverride = 0;
+        if (m_featureLabel)  m_featureLabel->setString("Tier: Star Rate Only");
+        if (m_overrideLabel) m_overrideLabel->setString("Adj: 0*");
+        this->recalculate();
+        Notification::create("Reset all inputs!", NotificationIcon::Info)->show();
+    }
+
     void onCopyLog(CCObject*) {
         this->recalculate();
-        std::string name = m_level ? std::string(m_level->m_levelName) : "Unknown";
-        int id = m_level ? m_level->m_levelID.value() : 0;
+        std::string name    = m_level ? std::string(m_level->m_levelName) : "Unknown";
+        int id              = m_level ? m_level->m_levelID.value() : 0;
         std::string creator = m_level ? std::string(m_level->m_creatorName) : "Unknown";
-        std::string lenStr = getLengthName(m_level ? m_level->m_levelLength : 2);
+        int objs            = m_level ? m_level->m_objectCount.value() : 0;
+        int secs            = parseInt(m_timeSecIn);
+        std::string lenStr  = getLengthName(m_level ? m_level->m_levelLength : 2);
+
+        std::string userNotes = m_notesInput ? m_notesInput->getString() : "";
+        if (userNotes.empty()) {
+            userNotes = "Verified with Antic's Counter (240Hz) + GDPS Mod Rater v2.1";
+        }
 
         std::string logText = fmt::format(
             "**Level Name & ID:** {} ({})\n"
             "**Creator:** {}\n"
-            "**Length:** {}\n"
+            "**Length & Time:** {} ({} / {}s)  |  **Objects:** {}\n"
             "**Antic's Counter (240Hz):** 0-1f: {} | 2f: {} | 3f: {} | 4f: {} | 5-6f: {} | 7-8f: {} | 9-12f: {} | 13-16f: {} | 17-24f: {} | 25-30f: {} | 31-40f: {} | 41-60f: {}\n"
             "**CPS:** Avg {} / Peak {}\n"
-            "**Modifiers:** Chokepoint: {} | Memory/2.2: {} | Wave/Ship/Swing: {}\n"
+            "**Modifiers:** Chokepoint: {} | Memory/2.2: {} | Wave/Ship/Swing: {} | 2P: {}\n"
             "**Calculator Output:** {}\n"
-            "**Feature Tier:** [Rate / Feature / Epic / Legendary / Mythic]\n"
-            "**Notes:** Verified with Antic's Counter + GDPS Mod Rater v1.1",
-            name, id, creator, lenStr,
+            "**Feature Tier:** {}\n"
+            "**Notes:** {}",
+            name, id, creator, lenStr, formatTimeMMSS(secs), secs, objs,
             parseInt(m_f0_1), parseInt(m_f2), parseInt(m_f3), parseInt(m_f4),
             parseInt(m_f5_6), parseInt(m_f7_8), parseInt(m_f9_12), parseInt(m_f13_16),
             parseInt(m_f17_24), parseInt(m_f25_30), parseInt(m_f31_40), parseInt(m_f41_60),
@@ -209,7 +353,10 @@ protected:
             m_chokepoint ? "Yes" : "No",
             m_memory ? "Yes" : "No",
             m_waveShip ? "Yes" : "No",
-            m_lastRatingStr
+            m_twoPlayer ? "Yes" : "No",
+            m_lastRatingStr,
+            getFeatureName(),
+            userNotes
         );
 
         clipboard::write(logText);
@@ -217,27 +364,35 @@ protected:
     }
 
     bool init(GJGameLevel* level) {
-        if (!Popup::init(440.f, 285.f)) return false;
+        if (!Popup::init(460.f, 315.f)) return false;
 
         m_level = level;
-        this->setTitle("GDPS Mod Rater v1.1 (Antic's 240Hz Only)");
+        this->setTitle("GDPS Mod Rater v2.1 (Antic's 240Hz Only)");
 
         auto winSize = m_mainLayer->getContentSize();
+        int initialSecs = detectLevelSeconds(level);
 
         // Level Info Header
         std::string infoStr = level
-            ? fmt::format("{} (ID: {}) - {} [{}]", level->m_levelName, level->m_levelID.value(), level->m_creatorName, getLengthName(level->m_levelLength))
+            ? fmt::format(
+                "{} (ID: {}) - {} [{} | {}]",
+                level->m_levelName,
+                level->m_levelID.value(),
+                level->m_creatorName,
+                getLengthName(level->m_levelLength),
+                formatTimeMMSS(initialSecs)
+              )
             : "No Level Loaded";
         auto infoLbl = CCLabelBMFont::create(infoStr.c_str(), "chatFont.fnt");
-        infoLbl->setScale(0.65f);
-        infoLbl->setPosition({winSize.width / 2, winSize.height - 44.f});
+        infoLbl->setScale(0.62f);
+        infoLbl->setPosition({winSize.width / 2, winSize.height - 42.f});
         m_mainLayer->addChild(infoLbl);
 
-        // 6 X-columns evenly spaced across 440px popup
-        float colX[6] = {55.f, 121.f, 187.f, 253.f, 319.f, 385.f};
+        // 6 X-columns evenly spaced across 460px popup
+        float colX[6] = {55.f, 125.f, 195.f, 265.f, 335.f, 405.f};
 
         // Row 1: Tight / Demon Safe-Frame Buckets (0-1 through 7-8)
-        float row1Y = winSize.height - 82.f;
+        float row1Y = winSize.height - 78.f;
         m_f0_1 = addBucketInput("0-1/240", {colX[0], row1Y});
         m_f2   = addBucketInput("2/240",   {colX[1], row1Y});
         m_f3   = addBucketInput("3/240",   {colX[2], row1Y});
@@ -246,7 +401,7 @@ protected:
         m_f7_8 = addBucketInput("7-8/240", {colX[5], row1Y});
 
         // Row 2: Wider / Endurance Safe-Frame Buckets (9-12 through 41-60)
-        float row2Y = winSize.height - 126.f;
+        float row2Y = winSize.height - 120.f;
         m_f9_12  = addBucketInput("9-12/240",  {colX[0], row2Y});
         m_f13_16 = addBucketInput("13-16/240", {colX[1], row2Y});
         m_f17_24 = addBucketInput("17-24/240", {colX[2], row2Y});
@@ -254,26 +409,67 @@ protected:
         m_f31_40 = addBucketInput("31-40/240", {colX[4], row2Y});
         m_f41_60 = addBucketInput("41-60/240", {colX[5], row2Y});
 
-        // Row 3: CPS Inputs + Gameplay Modifiers
-        float row3Y = winSize.height - 178.f;
-        m_avgCps  = addBucketInput("Avg CPS",  {78.f, row3Y}, 60.f);
-        m_peakCps = addBucketInput("Peak CPS", {154.f, row3Y}, 60.f);
+        // Row 3: Avg CPS, Peak CPS, Level Time (Seconds) + 4 Gameplay Modifiers
+        float row3Y = winSize.height - 166.f;
+        m_avgCps    = addBucketInput("Avg CPS",   {56.f, row3Y}, 52.f);
+        m_peakCps   = addBucketInput("Peak CPS",  {118.f, row3Y}, 52.f);
+        m_timeSecIn = addBucketInput("Time (sec)",{180.f, row3Y}, 52.f);
+        m_timeSecIn->setString(fmt::format("{}", initialSecs));
 
-        addToggle("Chokepoint Heavy", {228.f, row3Y + 14.f}, &m_chokepoint);
-        addToggle("Memory / 2.2 Cam", {228.f, row3Y - 4.f},  &m_memory);
-        addToggle("Wave/Ship/Swing",  {228.f, row3Y - 22.f}, &m_waveShip);
+        bool is2P = level ? level->m_twoPlayerMode : false;
+        addToggle("Chokepoints",   {232.f, row3Y + 12.f}, &m_chokepoint, false);
+        addToggle("Memory/2.2",    {232.f, row3Y - 6.f},  &m_memory, false);
+        addToggle("Wave/Ship/Swg", {344.f, row3Y + 12.f}, &m_waveShip, false);
+        addToggle("2-Player Mode", {344.f, row3Y - 6.f},  &m_twoPlayer, is2P);
 
-        // Output Banner
+        // Row 4: Moderator Notes Input
+        float row4Y = winSize.height - 208.f;
+        auto notesLbl = CCLabelBMFont::create("Notes:", "goldFont.fnt");
+        notesLbl->setScale(0.38f);
+        notesLbl->setAnchorPoint({0.f, 0.5f});
+        notesLbl->setPosition({34.f, row4Y});
+        m_mainLayer->addChild(notesLbl);
+
+        m_notesInput = TextInput::create(355.f, "Optional notes (e.g., chokepoint at 68%, clean sync)...");
+        m_notesInput->setScale(0.85f);
+        m_notesInput->setPosition({255.f, row4Y});
+        m_mainLayer->addChild(m_notesInput);
+
+        // Live Stats & Output Banners
+        m_statsLabel = CCLabelBMFont::create("", "chatFont.fnt");
+        m_statsLabel->setScale(0.55f);
+        m_statsLabel->setPosition({winSize.width / 2, 82.f});
+        m_mainLayer->addChild(m_statsLabel);
+
         m_resultLabel = CCLabelBMFont::create("Score: 0.0  |  Auto 1* / Easy 2*", "goldFont.fnt");
-        m_resultLabel->setScale(0.55f);
-        m_resultLabel->setPosition({winSize.width / 2, 60.f});
+        m_resultLabel->setScale(0.54f);
+        m_resultLabel->setPosition({winSize.width / 2, 62.f});
         m_mainLayer->addChild(m_resultLabel);
 
-        // Copy Mod Log Button
-        auto copySpr = ButtonSprite::create("Copy #mod-logs", "goldFont.fnt", "GJ_button_01.png", 0.7f);
+        // Bottom Action Bar: Feature Tier Cycle | +/-1* Override | Copy #mod-logs | Reset
+        float btnY = 26.f;
+
+        auto featSpr = ButtonSprite::create("Tier: Star Rate Only", "goldFont.fnt", "GJ_button_04.png", 0.52f);
+        m_featureLabel = featSpr->m_label;
+        auto featBtn = CCMenuItemSpriteExtra::create(featSpr, this, menu_selector(RaterPopup::onCycleFeature));
+        featBtn->setPosition({82.f, btnY});
+        m_buttonMenu->addChild(featBtn);
+
+        auto ovrSpr = ButtonSprite::create("Adj: 0*", "goldFont.fnt", "GJ_button_05.png", 0.52f);
+        m_overrideLabel = ovrSpr->m_label;
+        auto ovrBtn = CCMenuItemSpriteExtra::create(ovrSpr, this, menu_selector(RaterPopup::onCycleOverride));
+        ovrBtn->setPosition({184.f, btnY});
+        m_buttonMenu->addChild(ovrBtn);
+
+        auto copySpr = ButtonSprite::create("Copy #mod-logs", "goldFont.fnt", "GJ_button_01.png", 0.56f);
         auto copyBtn = CCMenuItemSpriteExtra::create(copySpr, this, menu_selector(RaterPopup::onCopyLog));
-        copyBtn->setPosition({winSize.width / 2, 26.f});
+        copyBtn->setPosition({296.f, btnY});
         m_buttonMenu->addChild(copyBtn);
+
+        auto resetSpr = ButtonSprite::create("Reset", "goldFont.fnt", "GJ_button_06.png", 0.52f);
+        auto resetBtn = CCMenuItemSpriteExtra::create(resetSpr, this, menu_selector(RaterPopup::onResetAll));
+        resetBtn->setPosition({398.f, btnY});
+        m_buttonMenu->addChild(resetBtn);
 
         this->recalculate();
         return true;
@@ -291,6 +487,7 @@ public:
     }
 };
 
+// 1. Pause Menu Button
 class $modify(MyPauseLayer, PauseLayer) {
     void customSetup() {
         PauseLayer::customSetup();
@@ -316,6 +513,43 @@ class $modify(MyPauseLayer, PauseLayer) {
     }
 
     void onOpenRater(CCObject*) {
+        auto playLayer = PlayLayer::get();
+        GJGameLevel* level = playLayer ? playLayer->m_level : nullptr;
+        RaterPopup::create(level)->show();
+    }
+};
+
+// 2. Level Complete End-Screen Button
+class $modify(MyEndLevelLayer, EndLevelLayer) {
+    void customSetup() {
+        EndLevelLayer::customSetup();
+
+        auto rightMenu = this->getChildByID("right-button-menu");
+        if (!rightMenu) {
+            if (auto mainLayer = this->getChildByID("main-layer")) {
+                rightMenu = mainLayer->getChildByID("button-menu");
+            }
+        }
+        if (!rightMenu) return;
+
+        auto spr = CircleButtonSprite::createWithSpriteFrameName(
+            "GJ_starsIcon_001.png",
+            1.0f,
+            CircleBaseColor::Green,
+            CircleBaseSize::Small
+        );
+
+        auto btn = CCMenuItemSpriteExtra::create(
+            spr,
+            this,
+            menu_selector(MyEndLevelLayer::onOpenRaterEnd)
+        );
+        btn->setID("gdps-mod-rater-end-btn"_spr);
+        rightMenu->addChild(btn);
+        rightMenu->updateLayout();
+    }
+
+    void onOpenRaterEnd(CCObject*) {
         auto playLayer = PlayLayer::get();
         GJGameLevel* level = playLayer ? playLayer->m_level : nullptr;
         RaterPopup::create(level)->show();
