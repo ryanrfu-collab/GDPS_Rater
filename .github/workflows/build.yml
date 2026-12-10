@@ -2,23 +2,42 @@ name: Build Geode Mod
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
   build:
-    name: Build Windows .geode
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
+    name: Build (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: win
+            os: windows-latest
+          - platform: android64
+            os: ubuntu-latest
+          - platform: android32
+            os: ubuntu-latest
+          - platform: macos
+            os: macos-latest
 
-      - name: Setup Geode SDK
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Geode Mod
         uses: geode-sdk/build-geode-mod@main
         with:
-          ndk: false
+          platform: ${{ matrix.platform }}
+          upload: true
 
-      - name: Upload .geode artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: gdps.mod-rater
-          path: build/*.geode
+  merge:
+    name: Merge Multi-Platform .geode
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Merge Artifacts
+        uses: geode-sdk/build-geode-mod/merge@main
